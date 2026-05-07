@@ -1,0 +1,11 @@
+.env
+*.json
+!pyproject.toml
+__pycache__/
+*.py[cod]
+.venv/
+dist/
+*.egg-info/
+.DS_Store
+.claude/
+.vscode/

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import date, timedelta
 from typing import Any
 
 from src.config import settings
@@ -15,7 +16,6 @@ _DATE_PRESETS = {
     "last_month": "last_month",
 }
 
-# Core insight fields fetched for every level
 _INSIGHT_FIELDS = [
     "campaign_id", "campaign_name",
     "adset_id", "adset_name",
@@ -40,12 +40,14 @@ _INSIGHT_FIELDS = [
     "inline_link_click_ctr",
 ]
 
-# Lightweight fields for breakdown queries
 _BREAKDOWN_FIELDS = [
     "impressions", "reach", "clicks", "spend",
     "ctr", "cpm", "cpc",
     "actions", "cost_per_action_type", "purchase_roas",
 ]
+
+
+# ── Helpers ───────────────────────────────────────────────────────────────────
 
 
 def _require_credentials() -> None:
@@ -72,7 +74,6 @@ def _roas_value(roas_data: Any) -> float:
 
 
 def _to_float(val: Any) -> float:
-    """Safely cast Meta API values to float — handles strings, numbers, and action-lists."""
     if val is None:
         return 0.0
     if isinstance(val, (int, float)):
@@ -95,13 +96,11 @@ def _init_api():
 
 
 def _normalize_row(row: dict) -> dict:
-    """Parse action lists and cast numeric strings to proper types."""
     row["actions"] = _parse_actions(row.get("actions"))
     row["cost_per_action_type"] = _parse_actions(row.get("cost_per_action_type"))
     row["outbound_clicks"] = _parse_actions(row.get("outbound_clicks"))
     row["video_thruplay_watched_actions"] = _parse_actions(row.get("video_thruplay_watched_actions"))
 
-    # Named conversion metrics
     row["purchases"] = _extract(row["actions"], "purchase")
     row["add_to_cart"] = _extract(row["actions"], "add_to_cart")
     row["initiated_checkout"] = _extract(row["actions"], "initiate_checkout")
@@ -116,11 +115,8 @@ def _normalize_row(row: dict) -> dict:
     row["purchase_value"] = round(roas * spend, 2)
     row["cost_per_purchase"] = round(spend / row["purchases"], 2) if row["purchases"] > 0 else None
 
-    # Cast int fields
     for f in ["impressions", "reach", "clicks", "unique_clicks", "inline_link_clicks"]:
         row[f] = int(row[f]) if row.get(f) else 0
-
-    # Cast float fields (some are returned as action-lists by Meta API)
     for f in ["spend", "ctr", "cpc", "cpm", "cpp", "frequency", "unique_ctr",
               "inline_link_click_ctr", "outbound_clicks_ctr"]:
         row[f] = _to_float(row.get(f))
@@ -128,63 +124,13 @@ def _normalize_row(row: dict) -> dict:
     return row
 
 
-# ── Public async API ──────────────────────────────────────────────────────────
-
-
-async def get_insights(
-    date_range: str = "last_30d",
-    level: str = "campaign",
-) -> dict[str, Any]:
-    """Campaign / adset / ad level insights with full conversion metrics."""
-    _require_credentials()
-    return await asyncio.to_thread(_fetch_insights_sync, date_range, level)
-
-
-async def get_demographic_breakdown(date_range: str = "last_30d") -> dict[str, Any]:
-    """Insights broken down by age × gender."""
-    _require_credentials()
-    return await asyncio.to_thread(_fetch_breakdown_sync, date_range, ["age", "gender"])
-
-
-async def get_placement_breakdown(date_range: str = "last_30d") -> dict[str, Any]:
-    """Insights broken down by publisher platform and placement position."""
-    _require_credentials()
-    return await asyncio.to_thread(_fetch_breakdown_sync, date_range, ["publisher_platform", "platform_position"])
-
-
-async def get_device_breakdown(date_range: str = "last_30d") -> dict[str, Any]:
-    """Insights broken down by device."""
-    _require_credentials()
-    return await asyncio.to_thread(_fetch_breakdown_sync, date_range, ["impression_device"])
-
-
-async def get_daily_trends(date_range: str = "last_30d") -> dict[str, Any]:
-    """Day-by-day account-level performance time series."""
-    _require_credentials()
-    return await asyncio.to_thread(_fetch_daily_trends_sync, date_range)
-
-
-# ── Sync workers (run in thread pool) ────────────────────────────────────────
-
-
-def _fetch_insights_sync(date_range: str, level: str) -> dict[str, Any]:
-    account = _init_api()
-    preset = _DATE_PRESETS.get(date_range, "last_30d")
-
-    insights = account.get_insights(
-        fields=_INSIGHT_FIELDS,
-        params={"date_preset": preset, "level": level, "limit": 500},
-    )
-
-    rows: list[dict] = [_normalize_row(dict(i)) for i in insights]
-
+def _make_summary(rows: list[dict], date_range: str, level: str) -> dict[str, Any]:
     total_spend = sum(r["spend"] for r in rows)
     total_impressions = sum(r["impressions"] for r in rows)
     total_clicks = sum(r["clicks"] for r in rows)
     total_reach = sum(r["reach"] for r in rows)
     total_purchases = sum(r["purchases"] for r in rows)
     total_purchase_value = sum(r["purchase_value"] for r in rows)
-
     return {
         "platform": "meta_ads",
         "date_range": date_range,
@@ -208,10 +154,126 @@ def _fetch_insights_sync(date_range: str, level: str) -> dict[str, Any]:
     }
 
 
+def _get_actual_date_range(preset: str) -> tuple[date, date]:
+    """Return (since, until) dates for the given preset."""
+    today = date.today()
+    yesterday = today - timedelta(days=1)
+    if preset == "last_7d":
+        return yesterday - timedelta(days=6), yesterday
+    if preset == "last_30d":
+        return yesterday - timedelta(days=29), yesterday
+    if preset == "last_90d":
+        return yesterday - timedelta(days=89), yesterday
+    if preset == "this_month":
+        return today.replace(day=1), yesterday
+    if preset == "last_month":
+        first_of_this = today.replace(day=1)
+        last_of_prev = first_of_this - timedelta(days=1)
+        first_of_prev = last_of_prev.replace(day=1)
+        return first_of_prev, last_of_prev
+    return yesterday - timedelta(days=29), yesterday
+
+
+def _get_previous_date_range(preset: str) -> tuple[date, date]:
+    """Return the equivalent period immediately before the given preset."""
+    since, until = _get_actual_date_range(preset)
+    span = (until - since).days + 1
+    prev_until = since - timedelta(days=1)
+    prev_since = prev_until - timedelta(days=span - 1)
+    return prev_since, prev_until
+
+
+def _days_elapsed(preset: str) -> int:
+    since, _ = _get_actual_date_range(preset)
+    return (date.today() - since).days
+
+
+def _period_total_days(preset: str) -> int:
+    since, until = _get_actual_date_range(preset)
+    return (until - since).days + 1
+
+
+# ── Public async API ──────────────────────────────────────────────────────────
+
+
+async def get_insights(date_range: str = "last_30d", level: str = "campaign") -> dict[str, Any]:
+    _require_credentials()
+    return await asyncio.to_thread(_fetch_insights_sync, date_range, level)
+
+
+async def get_previous_period_insights(date_range: str = "last_30d", level: str = "campaign") -> dict[str, Any]:
+    """Same metrics for the period immediately preceding the given preset."""
+    _require_credentials()
+    since, until = _get_previous_date_range(date_range)
+    return await asyncio.to_thread(_fetch_by_date_range_sync, str(since), str(until), level)
+
+
+async def get_demographic_breakdown(date_range: str = "last_30d") -> dict[str, Any]:
+    _require_credentials()
+    return await asyncio.to_thread(_fetch_breakdown_sync, date_range, ["age", "gender"])
+
+
+async def get_placement_breakdown(date_range: str = "last_30d") -> dict[str, Any]:
+    _require_credentials()
+    return await asyncio.to_thread(_fetch_breakdown_sync, date_range, ["publisher_platform", "platform_position"])
+
+
+async def get_device_breakdown(date_range: str = "last_30d") -> dict[str, Any]:
+    _require_credentials()
+    return await asyncio.to_thread(_fetch_breakdown_sync, date_range, ["impression_device"])
+
+
+async def get_hourly_breakdown(date_range: str = "last_7d") -> dict[str, Any]:
+    """Spend/CTR/impressions broken down by hour of day (account timezone)."""
+    _require_credentials()
+    return await asyncio.to_thread(
+        _fetch_breakdown_sync, date_range,
+        ["hourly_stats_aggregated_by_advertiser_time_zone"]
+    )
+
+
+async def get_daily_trends(date_range: str = "last_30d") -> dict[str, Any]:
+    _require_credentials()
+    return await asyncio.to_thread(_fetch_daily_trends_sync, date_range)
+
+
+async def get_campaign_budgets() -> dict[str, Any]:
+    """Campaign names, status, daily/lifetime budgets, and objective."""
+    _require_credentials()
+    return await asyncio.to_thread(_fetch_campaign_budgets_sync)
+
+
+# ── Sync workers ──────────────────────────────────────────────────────────────
+
+
+def _fetch_insights_sync(date_range: str, level: str) -> dict[str, Any]:
+    account = _init_api()
+    preset = _DATE_PRESETS.get(date_range, "last_30d")
+    insights = account.get_insights(
+        fields=_INSIGHT_FIELDS,
+        params={"date_preset": preset, "level": level, "limit": 500},
+    )
+    rows = [_normalize_row(dict(i)) for i in insights]
+    return _make_summary(rows, date_range, level)
+
+
+def _fetch_by_date_range_sync(since: str, until: str, level: str) -> dict[str, Any]:
+    account = _init_api()
+    insights = account.get_insights(
+        fields=_INSIGHT_FIELDS,
+        params={
+            "time_range": {"since": since, "until": until},
+            "level": level,
+            "limit": 500,
+        },
+    )
+    rows = [_normalize_row(dict(i)) for i in insights]
+    return _make_summary(rows, f"{since} to {until}", level)
+
+
 def _fetch_breakdown_sync(date_range: str, breakdowns: list[str]) -> dict[str, Any]:
     account = _init_api()
     preset = _DATE_PRESETS.get(date_range, "last_30d")
-
     insights = account.get_insights(
         fields=_BREAKDOWN_FIELDS,
         params={
@@ -221,14 +283,12 @@ def _fetch_breakdown_sync(date_range: str, breakdowns: list[str]) -> dict[str, A
             "limit": 500,
         },
     )
-
     rows = []
     for insight in insights:
         row = dict(insight)
         actions = _parse_actions(row.pop("actions", None))
         row.pop("cost_per_action_type", None)
         roas_data = row.pop("purchase_roas", None)
-
         row["purchases"] = _extract(actions, "purchase")
         row["add_to_cart"] = _extract(actions, "add_to_cart")
         spend = float(row.get("spend", 0) or 0)
@@ -236,21 +296,17 @@ def _fetch_breakdown_sync(date_range: str, breakdowns: list[str]) -> dict[str, A
         row["roas"] = roas
         row["purchase_value"] = round(roas * spend, 2)
         row["cost_per_purchase"] = round(spend / row["purchases"], 2) if row["purchases"] > 0 else None
-
         for f in ["impressions", "reach", "clicks"]:
             row[f] = int(row.get(f) or 0)
         for f in ["spend", "ctr", "cpm", "cpc"]:
             row[f] = _to_float(row.get(f))
-
         rows.append(row)
-
     return {"breakdowns": breakdowns, "date_range": date_range, "rows": rows}
 
 
 def _fetch_daily_trends_sync(date_range: str) -> dict[str, Any]:
     account = _init_api()
     preset = _DATE_PRESETS.get(date_range, "last_30d")
-
     insights = account.get_insights(
         fields=_BREAKDOWN_FIELDS + ["date_start", "date_stop"],
         params={
@@ -260,29 +316,47 @@ def _fetch_daily_trends_sync(date_range: str) -> dict[str, Any]:
             "limit": 500,
         },
     )
-
     rows = []
     for insight in insights:
         row = dict(insight)
         actions = _parse_actions(row.pop("actions", None))
         row.pop("cost_per_action_type", None)
         roas_data = row.pop("purchase_roas", None)
-
         row["purchases"] = _extract(actions, "purchase")
         row["add_to_cart"] = _extract(actions, "add_to_cart")
         spend = float(row.get("spend", 0) or 0)
         roas = _roas_value(roas_data)
         row["roas"] = roas
         row["purchase_value"] = round(roas * spend, 2)
-
         for f in ["impressions", "reach", "clicks"]:
             row[f] = int(row.get(f) or 0)
         for f in ["spend", "ctr", "cpm", "cpc"]:
             row[f] = _to_float(row.get(f))
-
         rows.append(row)
-
     return {
         "date_range": date_range,
         "rows": sorted(rows, key=lambda x: x.get("date_start", "")),
     }
+
+
+def _fetch_campaign_budgets_sync() -> dict[str, Any]:
+    from facebook_business.api import FacebookAdsApi
+    from facebook_business.adobjects.adaccount import AdAccount
+    FacebookAdsApi.init(access_token=settings.META_ACCESS_TOKEN)
+    account = AdAccount(f"act_{settings.META_AD_ACCOUNT_ID}")
+
+    campaigns = account.get_campaigns(fields=[
+        "id", "name", "status", "effective_status",
+        "daily_budget", "lifetime_budget",
+        "start_time", "stop_time",
+        "objective", "bid_strategy",
+    ])
+    rows = []
+    for c in campaigns:
+        row = dict(c)
+        # Meta returns budgets as integer strings in the account's minor currency unit (/100)
+        for b in ("daily_budget", "lifetime_budget"):
+            if row.get(b):
+                row[b] = float(row[b]) / 100
+        rows.append(row)
+    return {"rows": rows}
